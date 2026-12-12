@@ -275,6 +275,8 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   int _customInt = 0xFFE8F5E9;
   String _key = '';
   int _lastPage = 1;
+  int _fileLen = 0;
+  int _fileMod = 0;
   int _pageCount = 0;
   Set<int> _bookmarks = {};
   List<_OutlineItem> _outline = [];
@@ -308,6 +310,9 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     _ink.penStyle = InkStyle.values[ps >= 0 && ps < InkStyle.values.length ? ps : 0];
     _ink.invertInk = _themeIndex == 2;
     _key = await Store.keyFor(widget.path);
+    final pdfFile = File(widget.path);
+    _fileLen = await pdfFile.length();
+    _fileMod = (await pdfFile.lastModified()).millisecondsSinceEpoch;
     final m = await Store.readJson('meta_$_key.json');
     _lastPage = widget.startPage ?? (m['page'] as int?) ?? 1;
     _bookmarks = {
@@ -1243,9 +1248,14 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
               const ColorFilter.mode(Colors.transparent, BlendMode.dst),
           child: ValueListenableBuilder<bool>(
             valueListenable: _ink.drawing,
-            builder: (context, drawing, _) => PdfViewer.file(
-              widget.path,
-              key: ValueKey(widget.path),
+            builder: (context, drawing, _) => PdfViewer(
+              // The key includes size and time, so after a page change the
+              // viewer loads the new file instead of a cached old copy.
+              PdfDocumentRefFile(
+                widget.path,
+                key: PdfDocumentRefKey(widget.path, [_fileLen, _fileMod]),
+              ),
+              key: ValueKey('${widget.path}-$_fileLen-$_fileMod'),
               controller: _controller,
               initialPageNumber: _lastPage,
               params: PdfViewerParams(
