@@ -26,7 +26,43 @@ class Store {
     return d;
   }
 
+  /// Folder where your notebooks (PDF files made by the app) are kept.
+  static Future<Directory> notebooks() async {
+    final d = Directory('${(await docs()).path}/notebooks');
+    if (!await d.exists()) await d.create(recursive: true);
+    return d;
+  }
+
   static String baseName(String path) => path.split('/').last;
+
+  /// Copies pen notes + bookmarks when a file is renamed (the key depends on
+  /// the file name).
+  static Future<void> copyNotes(String oldPath, String newPath) async {
+    try {
+      final len = await File(oldPath).length();
+      final ok = keyForNameLen(baseName(oldPath), len);
+      final nk = keyForNameLen(baseName(newPath), len);
+      for (final prefix in ['ink_', 'meta_']) {
+        final src = await fileNamed('$prefix$ok.json');
+        if (await src.exists()) {
+          final dst = await fileNamed('$prefix$nk.json');
+          await dst.writeAsString(await src.readAsString());
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Removes the saved notes of a file (used when a notebook is deleted).
+  static Future<void> deleteNotes(String path) async {
+    try {
+      final len = await File(path).length();
+      final k = keyForNameLen(baseName(path), len);
+      for (final prefix in ['ink_', 'meta_']) {
+        final f = await fileNamed('$prefix$k.json');
+        if (await f.exists()) await f.delete();
+      }
+    } catch (_) {}
+  }
 
   /// Same PDF (same name and size) always gives the same key.
   static Future<String> keyFor(String pdfPath) async {
@@ -66,8 +102,10 @@ class Store {
   }
 
   /// Picks a file name inside the library that does not exist yet.
-  static Future<String> uniqueLibraryPath(String fileName) async {
-    final lib = await library();
+  static Future<String> uniqueLibraryPath(String fileName) async =>
+      uniquePathIn(await library(), fileName);
+
+  static Future<String> uniquePathIn(Directory lib, String fileName) async {
     String dot = '';
     String stem = fileName;
     final i = fileName.lastIndexOf('.');

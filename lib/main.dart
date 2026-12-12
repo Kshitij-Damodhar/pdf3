@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import 'ink.dart';
+import 'notebooks.dart';
 import 'store.dart';
 import 'toolbar.dart';
 import 'tools.dart';
@@ -95,30 +96,44 @@ class LibraryPage extends StatefulWidget {
   State<LibraryPage> createState() => _LibraryPageState();
 }
 
-class _LibraryPageState extends State<LibraryPage> {
+class _LibraryPageState extends State<LibraryPage>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabs = TabController(length: 2, vsync: this);
   List<File> _files = [];
+  List<File> _books = [];
   bool _loading = true;
 
   @override
   void initState() {
     super.initState();
+    _tabs.addListener(() {
+      if (mounted) setState(() {});
+    });
     _refresh();
   }
 
-  Future<void> _refresh() async {
-    final lib = await Store.library();
+  @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  Future<List<File>> _pdfsIn(Directory dir) async {
     final list = <File>[];
-    await for (final e in lib.list()) {
+    await for (final e in dir.list()) {
       if (e is File && e.path.toLowerCase().endsWith('.pdf')) list.add(e);
     }
-    list.sort((a, b) {
-      final ta = a.lastModifiedSync();
-      final tb = b.lastModifiedSync();
-      return tb.compareTo(ta);
-    });
+    list.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+    return list;
+  }
+
+  Future<void> _refresh() async {
+    final files = await _pdfsIn(await Store.library());
+    final books = await _pdfsIn(await Store.notebooks());
     if (!mounted) return;
     setState(() {
-      _files = list;
+      _files = files;
+      _books = books;
       _loading = false;
     });
   }
@@ -153,36 +168,133 @@ class _LibraryPageState extends State<LibraryPage> {
     await _open(dest);
   }
 
-  Future<void> _delete(File f) async {
+  Future<void> _newNotebook() async {
+    final spec = await showNewNotebookDialog(context);
+    if (spec == null) return;
+    try {
+      final path = await createNotebookFile(spec);
+      if (!mounted) return;
+      await _open(path);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Could not create it: $e')));
+    }
+  }
+
+  Future<void> _delete(File f, {required bool book}) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Remove this PDF?'),
-        content: Text(
-            '${Store.baseName(f.path)} will be removed from the app. Your original file is not touched.'),
+        title: Text(book ? 'Delete this notebook?' : 'Remove this PDF?'),
+        content: Text(book
+            ? '"${notebookTitle(f.path)}" and everything you wrote in it will be deleted.'
+            : '${Store.baseName(f.path)} will be removed from the app. Your original file is not touched.'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('Cancel')),
           FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Remove')),
+              child: Text(book ? 'Delete' : 'Remove')),
         ],
       ),
     );
     if (ok == true) {
       try {
+        if (book) await Store.deleteNotes(f.path);
         await f.delete();
       } catch (_) {}
       _refresh();
     }
   }
 
+  Future<void> _rename(File f) async {
+    final ctl = TextEditingController(text: notebookTitle(f.path));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rename notebook'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Name'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Rename')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    var name = ctl.text.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    if (name.isEmpty || name == notebookTitle(f.path)) return;
+    final dir = await Store.notebooks();
+    final newPath = await Store.uniquePathIn(dir, '$name.pdf');
+    await Store.copyNotes(f.path, newPath);
+    await f.rename(newPath);
+    _refresh();
+  }
+
+  Widget _list(List<File> files, {required bool book}) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (files.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            book
+                ? 'No notebooks yet.\nTap "New notebook" to start one.'
+                : 'No PDFs yet.\nTap "Open PDF" to add one.',
+            textAlign: TextAlign.center,
+          ),
+        ),
+      );
+    }
+    return ListView.builder(
+      itemCount: files.length,
+      itemBuilder: (context, i) {
+        final f = files[i];
+        final mb = f.lengthSync() / (1024 * 1024);
+        final when = f.lastModifiedSync().toString().substring(0, 16);
+        return ListTile(
+          leading: Icon(book ? Icons.menu_book : Icons.picture_as_pdf),
+          title: Text(book ? notebookTitle(f.path) : Store.baseName(f.path)),
+          subtitle: Text(book
+              ? 'Last changed $when'
+              : '${mb.toStringAsFixed(1)} MB'),
+          onTap: () => _open(f.path),
+          trailing: book
+              ? PopupMenuButton<String>(
+                  onSelected: (v) {
+                    if (v == 'rename') _rename(f);
+                    if (v == 'delete') _delete(f, book: true);
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'rename', child: Text('Rename')),
+                    PopupMenuItem(value: 'delete', child: Text('Delete')),
+                  ],
+                )
+              : IconButton(
+                  tooltip: 'Remove',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () => _delete(f, book: false),
+                ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final onPdfs = _tabs.index == 0;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('My PDFs'),
+        title: const Text('PDF Notes'),
         actions: [
           IconButton(
             tooltip: 'App theme (light / dark)',
@@ -190,42 +302,32 @@ class _LibraryPageState extends State<LibraryPage> {
             onPressed: () => showAppThemeDialog(context),
           ),
         ],
+        bottom: TabBar(
+          controller: _tabs,
+          tabs: const [
+            Tab(icon: Icon(Icons.picture_as_pdf), text: 'My PDFs'),
+            Tab(icon: Icon(Icons.menu_book), text: 'My notebooks'),
+          ],
+        ),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _files.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text(
-                      'No PDFs yet.\nTap "Open PDF" to add one.',
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                )
-              : ListView.builder(
-                  itemCount: _files.length,
-                  itemBuilder: (context, i) {
-                    final f = _files[i];
-                    final mb = f.lengthSync() / (1024 * 1024);
-                    return ListTile(
-                      leading: const Icon(Icons.picture_as_pdf),
-                      title: Text(Store.baseName(f.path)),
-                      subtitle: Text('${mb.toStringAsFixed(1)} MB'),
-                      onTap: () => _open(f.path),
-                      trailing: IconButton(
-                        tooltip: 'Remove',
-                        icon: const Icon(Icons.delete_outline),
-                        onPressed: () => _delete(f),
-                      ),
-                    );
-                  },
-                ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _import,
-        icon: const Icon(Icons.folder_open),
-        label: const Text('Open PDF'),
+      body: TabBarView(
+        controller: _tabs,
+        children: [
+          _list(_files, book: false),
+          _list(_books, book: true),
+        ],
       ),
+      floatingActionButton: onPdfs
+          ? FloatingActionButton.extended(
+              onPressed: _import,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Open PDF'),
+            )
+          : FloatingActionButton.extended(
+              onPressed: _newNotebook,
+              icon: const Icon(Icons.add),
+              label: const Text('New notebook'),
+            ),
     );
   }
 }
@@ -287,6 +389,7 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
   final TextEditingController _jumpCtl = TextEditingController();
   static const double _thumbExtent = 214;
 
+  bool get _isNotebook => widget.path.contains('/notebooks/');
   String get _name => Store.baseName(widget.path);
   String get _stem {
     final i = _name.lastIndexOf('.');
@@ -761,8 +864,12 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         final after = v == 'after';
         final specs = _identity();
         specs.insert(after ? i + 1 : i, PageSpec.blank(ref.width, ref.height));
+        // In a notebook the new page is a copy of this page's paper (lines,
+        // grid...) but without any writing.
         _applyOps(
-          PageEdit.blank(after ? i + 1 : i, ref.width, ref.height),
+          _isNotebook
+              ? PageEdit.duplicate(i)
+              : PageEdit.blank(after ? i + 1 : i, ref.width, ref.height),
           specs,
           after ? i + 2 : i + 1,
         );
@@ -1128,9 +1235,25 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
     }
   }
 
+  /// Notebook: adds a fresh page (same paper) at the end and goes to it.
+  void _addNotebookPage() {
+    final doc = _doc;
+    if (doc == null) return;
+    final n = doc.pages.length;
+    final last = doc.pages[n - 1];
+    final specs = _identity()..add(PageSpec.blank(last.width, last.height));
+    _applyOps(PageEdit.duplicate(n - 1), specs, n + 1);
+  }
+
   Widget _pageNav() {
     return Row(
       children: [
+        if (_isNotebook)
+          IconButton(
+            tooltip: 'Add a new page at the end',
+            icon: const Icon(Icons.note_add_outlined),
+            onPressed: _addNotebookPage,
+          ),
         IconButton(
           tooltip: 'Previous page',
           icon: const Icon(Icons.chevron_left),
@@ -1146,7 +1269,13 @@ class _ReaderPageState extends State<ReaderPage> with WidgetsBindingObserver {
         IconButton(
           tooltip: 'Next page',
           icon: const Icon(Icons.chevron_right),
-          onPressed: () => _goTo(_pageNo.value + 1),
+          onPressed: () {
+            if (_isNotebook && _pageCount > 0 && _pageNo.value >= _pageCount) {
+              _addNotebookPage();
+            } else {
+              _goTo(_pageNo.value + 1);
+            }
+          },
         ),
       ],
     );
